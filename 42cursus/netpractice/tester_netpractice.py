@@ -6,6 +6,7 @@ import pwd
 import shutil
 import signal
 import subprocess
+import tarfile
 from contextlib import ExitStack, contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +22,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 
+TRAINING_USERNAME = None  # None or an empty string uses the OS login name.
 BROWSER_TIMEOUT = 15
 BACKGROUND_BROWSER_TIMEOUT = 75
 
@@ -30,7 +32,7 @@ BRIDGE = r"""<script>
   const level = Number(location.pathname.match(/level(\d+)\.html$/)?.[1] ?? 0);
   const defaultUsername = __REPLAY_USERNAME__;
   const login = document.getElementById('input_login');
-  if (login && !login.value) login.value = defaultUsername;
+  if (login) login.value = defaultUsername;
   async function poll() {
     try {
       const query = document.hidden ? '?background=1' : '';
@@ -316,17 +318,58 @@ class Handler(SimpleHTTPRequestHandler):
         self.reply(b"{}", "application/json")
 
 
+def extract_app(archive: Path, app_locations: tuple[Path, ...]) -> Path:
+    if not hasattr(tarfile, "data_filter"):
+        raise ValueError("Automatic extraction requires Python 3.12 or newer.")
+    # Stage extraction so a failed or incomplete archive leaves no tool directory.
+    with TemporaryDirectory(prefix=".netpractice-", dir=archive.parent) as staging:
+        stage = Path(staging)
+        with tarfile.open(archive, "r:gz") as bundle:
+            bundle.extractall(stage, filter="data")
+
+        for app in app_locations:
+            candidate = stage / app.relative_to(archive.parent)
+            if (
+                not candidate.is_symlink()
+                and not candidate.parent.is_symlink()
+                and (candidate / "level1.html").is_file()
+                and (candidate / "run.sh").is_file()
+            ):
+                break
+        else:
+            raise ValueError(f"{archive.name} does not contain the NetPractice tool.")
+
+        for app in app_locations:
+            if app.exists() or app.is_symlink() or app.parent.is_symlink():
+                continue
+            app.parent.mkdir(exist_ok=True)
+            subprocess.run(["mv", "-nT", "--", candidate, app], check=True)
+            if not candidate.exists():
+                return app
+        raise FileExistsError("No free NetPractice tool directory for extraction.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Replay exported JSON in NetPractice Training.")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     project = Path(__file__).resolve().parent
-    app = project / "net_practice"
-    if not (app / "level1.html").is_file():
-        parser.error(f"NetPractice files were not found in {app}.")
-
-    if not (app / "run.sh").is_file():
-        parser.error(f"run.sh was not found in {app}.")
+    app_locations = (
+        project / "net_practice",
+        project / "net_practice.1.9" / "net_practice",
+    )
+    for app in app_locations:
+        if (app / "level1.html").is_file() and (app / "run.sh").is_file():
+            break
+    else:
+        archive = project / "net_practice.1.9.tgz"
+        if not archive.is_file():
+            locations = ", ".join(str(path) for path in app_locations)
+            parser.error(f"Could not find the tool in {locations} or the archive {archive}.")
+        try:
+            app = extract_app(archive, app_locations)
+        except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+            parser.error(f"Could not extract {archive.name}: {error}")
     with ThreadingHTTPServer(("127.0.0.1", args.port),
                              partial(Handler, directory=str(app))) as server:
         # Let run.sh choose the port; open only the replay frontend.
@@ -475,7 +518,7 @@ def run_replay(server, backend, project, parser):
     server.results = Queue()
     server.browser_connected = Event()
     server.browser_deadline = 0
-    username = pwd.getpwuid(os.getuid()).pw_name
+    username = (TRAINING_USERNAME or "").strip() or pwd.getpwuid(os.getuid()).pw_name
     username_json = json.dumps(username).replace("<", "\\u003c")
     server.bridge = BRIDGE.replace(b"__REPLAY_USERNAME__", username_json.encode(), 1)
     Thread(target=server.serve_forever, daemon=True).start()
