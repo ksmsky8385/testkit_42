@@ -6,6 +6,7 @@ import pwd
 import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -18,13 +19,14 @@ from threading import Event, Thread, main_thread
 from time import monotonic, sleep
 from urllib.request import urlopen
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 
 TRAINING_USERNAME = None  # None or an empty string uses the OS login name.
 BROWSER_TIMEOUT = 15
 BACKGROUND_BROWSER_TIMEOUT = 75
+EVALUATION_SECONDS = 15 * 60
 
 
 BRIDGE = r"""<script>
@@ -33,13 +35,76 @@ BRIDGE = r"""<script>
   const defaultUsername = __REPLAY_USERNAME__;
   const login = document.getElementById('input_login');
   if (login) login.value = defaultUsername;
+  let timer, deadline, timeOverDialog, pauseButton, pausedRemaining;
+  let timeOverShown = false;
+  function renderTimer() {
+    if (deadline === undefined) return;
+    const remaining = Math.max(0, Math.ceil(
+      (pausedRemaining ?? (deadline - performance.now())) / 1000));
+    const minutes = String(Math.floor(remaining / 60)).padStart(2, '0');
+    const seconds = String(remaining % 60).padStart(2, '0');
+    const label = pausedRemaining === undefined ? 'Time remaining' : 'Paused';
+    timer.value = remaining ? `${label}: ${minutes}:${seconds}` : 'Time over';
+    if (!remaining && !timeOverShown) {
+      timeOverShown = true;
+      pauseButton.disabled = true;
+      timer.style.color = '#b91c1c';
+      timer.style.fontWeight = 'bold';
+      timeOverDialog.showModal();
+    }
+  }
   async function poll() {
     try {
-      const query = document.hidden ? '?background=1' : '';
-      const r = await fetch('/__replay/command' + query, {cache: 'no-store'});
+      const query = new URLSearchParams();
+      if (document.hidden) query.set('background', '1');
+      if (!localStorage.getItem('g_my_login')) {
+        const levels = JSON.parse(localStorage.getItem('g_my_eval') ?? '[]');
+        if (location.pathname === '/end.html' && levels.length === 3) {
+          query.set('evaluationEnded', '1');
+        } else if (level >= 6 && levels.at(-1) === level) {
+          query.set('evaluationRound', String(levels.length));
+          query.set('evaluationLevel', String(level));
+        }
+      }
+      const r = await fetch('/__replay/command?' + query, {cache: 'no-store'});
       if (!r.ok) return;
+      const remaining = r.headers.get('X-Evaluation-Remaining-Ms');
+      if (timer) {
+        timer.hidden = remaining === null;
+        pauseButton.hidden = timer.hidden;
+        if (timer.hidden) {
+          deadline = undefined;
+          pausedRemaining = undefined;
+        } else {
+          const paused = r.headers.get('X-Evaluation-Paused') === '1';
+          const estimate = performance.now() + Number(remaining);
+          deadline = paused || pausedRemaining !== undefined
+            ? estimate : Math.min(deadline ?? estimate, estimate);
+          pausedRemaining = paused ? Number(remaining) : undefined;
+          pauseButton.textContent = paused ? 'Resume' : 'Pause';
+          renderTimer();
+        }
+      }
       const c = await r.json();
       if (!c) return;
+      if (c.refreshHome) {
+        await report(c.id, '');
+        if (location.pathname === '/') location.reload();
+        else location.replace('/');
+        return;
+      }
+      if (c.evaluation) {
+        if (level >= 6 && !localStorage.getItem('g_my_login')) {
+          await report(c.id, '');
+        } else if (login) {
+          const start = document.querySelector('#tab_1 input[value="Start!"]');
+          if (start) start.click();
+          else await report(c.id, 'The Evaluation start button is unavailable.');
+        } else {
+          location.replace('/');
+        }
+        return;
+      }
       if (c.start) {
         if (level === 1 && localStorage.getItem('g_my_login')) {
           await report(c.id, '');
@@ -77,24 +142,23 @@ BRIDGE = r"""<script>
       }
       if (c.level !== level) return;
       let message = '';
+      let config;
       try {
         if (!localStorage.getItem('g_my_login')) {
           throw Error('Please sign in to Training in your browser.');
-        } else if (c.exportName) {
+        } else if (c.exportConfig) {
           const button = document.querySelector('#goals_id input[value="Get my config"]');
           if (!button) throw Error('The "Get my config" button is unavailable.');
           const download = window.my_download;
-          let started = false;
           window.my_download = (_, text) => {
-            download(c.exportName, text);
-            started = true;
+            config = text;
           };
           try {
             button.click();
           } finally {
             window.my_download = download;
           }
-          if (!started) throw Error('Could not start the config download.');
+          if (typeof config !== 'string') throw Error('Could not export the configuration.');
         } else if (c.fields) {
           const entries = Object.entries(c.fields).map(([id, value]) => {
             const field = document.getElementById(id);
@@ -118,17 +182,90 @@ BRIDGE = r"""<script>
           }
         }
       } catch (e) { message = String(e.message); }
-      await report(c.id, message);
+      await report(c.id, message, config);
     } catch (_) {
       // The terminal may have stopped the server.
     } finally { setTimeout(poll, 400); }
   }
-  async function report(id, message) {
+  async function report(id, message, config) {
     await fetch('/__replay/result', {
-      method: 'POST', keepalive: true, body: JSON.stringify({id, message})
+      method: 'POST', keepalive: config === undefined,
+      body: JSON.stringify({id, message, config})
     });
   }
-  addEventListener('load', poll, {once: true});
+  addEventListener('load', () => {
+    const goals = document.getElementById('goals_id');
+    if (level && goals) {
+      const fields = document.querySelectorAll('input[type="text"], textarea');
+      for (const field of fields) field.autocomplete = 'off';
+      const controls = document.createElement('div');
+      controls.setAttribute('role', 'group');
+      controls.setAttribute('aria-label', 'NetPractice tester controls');
+      Object.assign(controls.style, {
+        position: 'fixed', left: '0.5rem', bottom: '0.5rem', zIndex: '10',
+        display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem',
+        maxWidth: 'calc(100vw - 2rem)', boxSizing: 'border-box',
+        padding: '0.5rem', background: '#fff', color: '#172033',
+        border: '1px solid #aab4c2', borderRadius: '0.5rem',
+        boxShadow: '0 2px 6px #0003'
+      });
+      document.body.append(controls);
+      const clear = document.createElement('button');
+      clear.type = 'button';
+      clear.textContent = 'Clear editable fields';
+      clear.addEventListener('click', () => {
+        for (const field of fields) {
+          if (!field.matches(':disabled') && !field.readOnly) field.value = '';
+        }
+        goals.querySelector('input[value="Check again"]')?.click();
+      });
+      controls.append(clear);
+      if (level >= 6 && !localStorage.getItem('g_my_login')) {
+        pauseButton = document.createElement('button');
+        pauseButton.type = 'button';
+        pauseButton.hidden = true;
+        pauseButton.textContent = 'Pause';
+        pauseButton.addEventListener('click', async () => {
+          pauseButton.disabled = true;
+          try {
+            await fetch('/__replay/evaluation-pause', {
+              method: 'POST', body: pausedRemaining === undefined ? '1' : '0'
+            });
+          } finally {
+            pauseButton.disabled = timeOverShown;
+          }
+        });
+        timer = document.createElement('output');
+        timer.hidden = true;
+        controls.append(pauseButton, timer);
+        timeOverDialog = document.createElement('dialog');
+        timeOverDialog.setAttribute('aria-labelledby', 'evaluation-time-over');
+        timeOverDialog.innerHTML = `
+          <form method="dialog">
+            <h2 id="evaluation-time-over" style="color: #b91c1c">Time over</h2>
+            <p>The evaluation time has expired.</p>
+            <p>Return to the start screen or stay on this level?</p>
+            <button value="stay" autofocus>Stay on this level</button>
+            <button value="start">Go to start screen</button>
+          </form>`;
+        timeOverDialog.addEventListener('close', () => {
+          if (timeOverDialog.returnValue === 'start') location.replace('/');
+        });
+        document.body.append(timeOverDialog);
+        setInterval(renderTimer, 250);
+        goals.addEventListener('click', event => {
+          if (event.target.matches('input[value="Next"]') &&
+              deadline !== undefined &&
+              (pausedRemaining !== undefined || performance.now() >= deadline)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            renderTimer();
+          }
+        }, true);
+      }
+    }
+    poll();
+  }, {once: true});
   addEventListener('pagehide', () => {
     fetch('/__replay/command?leaving=1', {keepalive: true}).catch(() => {});
   });
@@ -137,7 +274,11 @@ BRIDGE = r"""<script>
 
 
 def fields(path):
-    data = json.loads(path.read_text(encoding="utf-8"))
+    return parse_fields(path.read_text(encoding="utf-8"))
+
+
+def parse_fields(config: str) -> dict[str, str]:
+    data = json.loads(config)
     if not isinstance(data, dict) or set(data) != {"ifs", "routes"}:
         raise ValueError('Please provide an exported JSON file containing "ifs" and "routes".')
     result = {}
@@ -157,15 +298,32 @@ def fields(path):
     return result
 
 
+def show_screen(section: str) -> None:
+    styled = sys.stdout.isatty() and os.environ.get("TERM", "dumb") != "dumb"
+    if styled:
+        print("\033[H\033[2J\033[3J", end="")
+    banner = "╭──────────────────────────╮\n│  NetPractice Tester 1.0  │\n╰──────────────────────────╯"
+    if styled:
+        banner = f"\033[1;36m{banner}\033[0m"
+    title = f"\033[1m{section}\033[0m" if styled else section
+    print(f"{banner}\n\n{title}\n", flush=True)
+
+
+def prompt(instructions: str) -> str:
+    print(f"\n{instructions}")
+    return input("  > ").strip()
+
+
 def choose(*options):
     choices = {str(number): number for number in range(1, len(options) + 1)}
     for number, option in enumerate(options, start=1):
-        print(f"{number}. {option}")
-    keys = "/".join(choices)
+        print(f"  [{number}]  {option}")
+    instructions = f"Choose an option (1–{len(options)})."
     while True:
-        choice = input(f"Please choose ({keys}): ").strip()
+        choice = prompt(instructions)
         if choice in choices:
             return choices[choice]
+        instructions = f"Invalid selection. Enter a number from 1 to {len(options)}."
 
 
 def move_downloaded_json(path, level):
@@ -174,10 +332,8 @@ def move_downloaded_json(path, level):
         if not source.is_file():
             print(f"Level {level}: {path.name} was not found in ~/Downloads.")
             return
-        answer = input(
-            f"Level {level}: Found {path.name} in ~/Downloads. "
-            "Move it to the project root? (Enter/y to move): "
-        ).strip().lower()
+        print(f"Found: ~/Downloads/{path.name}")
+        answer = prompt("Move to the project root? Enter / y to move, any other key to cancel.").lower()
         if answer not in ("", "y"):
             return
         fields(source)
@@ -196,14 +352,17 @@ def wait_for_fields(path, level):
             return fields(path)
         except FileNotFoundError:
             print(f"Missing file: {path.name}")
-            print("Please add it to the project root before retrying.")
+            print("Add it to the project root before retrying.\n")
             choice = choose(
                 "Retry this file", "Check the Downloads folder", "Return to the start screen"
             )
             if choice == 3:
                 return None
             if choice == 2:
+                show_screen(f"Level {level} · Check Downloads")
                 move_downloaded_json(path, level)
+            else:
+                show_screen(f"Level {level} · Retry JSON import")
 
 
 class BrowserClosed(Exception):
@@ -223,7 +382,8 @@ def open_browser(url, notify_closed):
         try:
             process = subprocess.Popen(
                 [browser, f"--user-data-dir={profile}", "--no-first-run",
-                 "--no-default-browser-check", "--disable-background-mode", f"--app={url}"],
+                 "--no-default-browser-check", "--disable-background-mode",
+                 "--disable-features=OutdatedBuildDetector", f"--app={url}"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, start_new_session=True,
             )
@@ -261,15 +421,23 @@ def open_browser(url, notify_closed):
                     watcher.join()
 
 
+def evaluation_now(now: float, pause: tuple[float | None, float]) -> float:
+    paused_at, paused_seconds = pause
+    return (now if paused_at is None else paused_at) - paused_seconds
+
+
 class Handler(SimpleHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
-    def reply(self, body, mime):
+    def reply(self, body, mime, *, remaining_ms: int | None = None, paused: bool = False):
         self.send_response(200)
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if remaining_ms is not None:
+            self.send_header("X-Evaluation-Remaining-Ms", str(remaining_ms))
+            self.send_header("X-Evaluation-Paused", "1" if paused else "0")
         self.end_headers()
         self.wfile.write(body)
 
@@ -277,11 +445,39 @@ class Handler(SimpleHTTPRequestHandler):
         request = urlsplit(self.path)
         path = request.path
         if path == "/__replay/command":
-            timeout = BACKGROUND_BROWSER_TIMEOUT if request.query == "background=1" else BROWSER_TIMEOUT
-            self.server.browser_deadline = monotonic() + timeout
-            if request.query != "leaving=1":
+            query = parse_qs(request.query)
+            now = monotonic()
+            timeout = BACKGROUND_BROWSER_TIMEOUT if "background" in query else BROWSER_TIMEOUT
+            self.server.browser_deadline = now + timeout
+            if "leaving" not in query:
                 self.server.browser_connected.set()
-            self.reply(json.dumps(self.server.command).encode(), "application/json")
+            deadline = self.server.evaluation_deadline
+            pause = self.server.evaluation_pause
+            remaining_ms = None
+            if deadline is not None:
+                now = evaluation_now(now, pause)
+                remaining_ms = max(0, int((deadline - now) * 1000))
+                if (
+                    pause[0] is None
+                    and now < deadline
+                    and self.server.evaluation_finished_at is None
+                ):
+                    rounds = self.server.evaluation_rounds
+                    level = query.get("evaluationLevel", [""])[0]
+                    round_number = query.get("evaluationRound", [""])[0]
+                    if (
+                        len(rounds) < 3
+                        and round_number == str(len(rounds) + 1)
+                        and re.fullmatch(r"[6-9]|10", level)
+                        and all(previous != int(level) for previous, _ in rounds)
+                    ):
+                        rounds.append((int(level), now))
+                        self.server.evaluation_level = int(level)
+                    if "evaluationEnded" in query and len(rounds) == 3:
+                        self.server.evaluation_finished_at = now
+                        self.server.evaluation_ended.set()
+            self.reply(json.dumps(self.server.command).encode(), "application/json",
+                       remaining_ms=remaining_ms, paused=pause[0] is not None)
         else:
             try:
                 with urlopen(self.server.upstream + self.path, timeout=5) as response:
@@ -298,9 +494,12 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_error(502, "NetPractice server unavailable")
 
     def do_POST(self):
+        if self.path == "/__replay/evaluation-pause":
+            self.set_evaluation_pause()
+            return
         size = self.headers.get("Content-Length", "0")
         if (self.path != "/__replay/result" or not size.isdecimal()
-                or not 0 < int(size) <= 4096):
+                or not 0 < int(size) <= 64 * 1024):
             self.send_error(400)
             return
         try:
@@ -308,13 +507,41 @@ class Handler(SimpleHTTPRequestHandler):
             if not isinstance(result["id"], int) or not isinstance(
                     result["message"], str):
                 raise ValueError
+            if "config" in result and not isinstance(result["config"], str):
+                raise ValueError
         except (ValueError, KeyError, TypeError):
             self.send_error(400)
             return
         current = self.server.command
         if current and current["id"] == result["id"]:
+            if current.get("evaluation") and not result["message"]:
+                self.server.evaluation_deadline = monotonic() + EVALUATION_SECONDS
             self.server.command = None
             self.server.results.put(result)
+        self.reply(b"{}", "application/json")
+
+    def set_evaluation_pause(self) -> None:
+        if self.headers.get("Content-Length") != "1":
+            self.send_error(400)
+            return
+        action = self.rfile.read(1)
+        if action not in (b"0", b"1"):
+            self.send_error(400)
+            return
+        now = monotonic()
+        deadline = self.server.evaluation_deadline
+        paused_at, paused_seconds = self.server.evaluation_pause
+        if (
+            deadline is None
+            or self.server.evaluation_finished_at is not None
+            or evaluation_now(now, (paused_at, paused_seconds)) >= deadline
+        ):
+            self.send_error(409)
+            return
+        if action == b"1" and paused_at is None:
+            self.server.evaluation_pause = (now, paused_seconds)
+        elif action == b"0" and paused_at is not None:
+            self.server.evaluation_pause = (None, paused_seconds + now - paused_at)
         self.reply(b"{}", "application/json")
 
 
@@ -353,6 +580,7 @@ def main():
     parser = argparse.ArgumentParser(description="Replay exported JSON in NetPractice Training.")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
+    show_screen("Browser setup")
     project = Path(__file__).resolve().parent
     app_locations = (
         project / "net_practice",
@@ -403,13 +631,16 @@ def fill_level(level, values, send, *, check=False):
         raise ValueError(error)
     count = len(values)
     noun = "field" if count == 1 else "fields"
-    print(f"Level {level}: Filled {count} {noun}.")
+    print(f"Level {level} · {count} {noun} filled")
+    width = max(map(len, values), default=0)
+    if values:
+        print()
     for field_id, value in values.items():
-        print(f"  {field_id} = {json.dumps(value)}")
+        print(f"  {field_id:<{width}}  =  {json.dumps(value)}")
     if check:
-        print('Clicked "Check again".')
+        print('\nBrowser: ran "Check again".')
     else:
-        print('Please click the "Check again" button.')
+        print('\nBrowser: click "Check again" to verify the configuration.')
 
 
 def run_training(project, send):
@@ -418,60 +649,88 @@ def run_training(project, send):
         raise ValueError(error)
 
     for level in range(1, 11):
+        show_screen(f"Training replay · Level {level}/10")
         values = wait_for_fields(project / f"level{level}.json", level)
         if values is None:
             return False
         fill_level(level, values, send, check=True)
         action = "Confirm Level 10" if level == 10 else "Next level"
+        instructions = f"{action} · Enter / y to continue, n / q for the menu."
         while True:
-            answer = input(f"{action}? (Enter/y continue, n/q menu): ").strip().lower()
+            answer = prompt(instructions).lower()
             if answer in ("n", "q"):
                 return False
             if answer not in ("", "y"):
+                print("Invalid selection.")
                 continue
+            show_screen(f"Training replay · Level {level}/10 · {action}")
             error = send(level, advance=level < 10)
             if not error:
                 break
-            print(error)
+            print(f"Could not continue\n  {error}")
     return True
 
 
 def export_level(level, path, send):
-    source = Path.home() / "Downloads" / f"{path.stem}-{uuid4().hex}.json"
-    error = send(level, exportName=source.name)
-    if error:
-        raise ValueError(error)
-
-    deadline = monotonic() + BROWSER_TIMEOUT
-    while not source.is_file():
-        if monotonic() >= deadline:
-            raise ValueError(f"Download did not finish in ~/Downloads: {source.name}")
-        sleep(0.2)
-    fields(source)
+    config = send(level, exportConfig=True)
+    exported = parse_fields(config)
+    downloads = Path.home() / "Downloads"
+    downloads.mkdir(exist_ok=True)
+    source = downloads / f"{path.stem}-{uuid4().hex}.json"
+    with source.open("x", encoding="utf-8") as output:
+        output.write(config)
 
     overwrite = path.exists() or path.is_symlink()
     if overwrite:
-        print(f"{path.name} already exists in the project root.")
-        if choose("Overwrite existing file", "Cancel") == 2:
-            print(f"Export kept in ~/Downloads/{source.name}.")
+        try:
+            existing = fields(path)
+        except (OSError, ValueError) as error:
+            print(f"Could not compare {path.name}: {error}")
+            print(f"Export kept at {source}.")
             return
+        print(f"Comparing with {path.name} in the project root.")
+        if existing == exported:
+            source.unlink()
+            print("All field values match. Export skipped.")
+            return
+
+        print("\nChanged fields\n")
+        for name in sorted(existing.keys() | exported.keys()):
+            if existing.get(name) == exported.get(name):
+                continue
+            before = json.dumps(existing[name]) if name in existing else "(missing)"
+            after = json.dumps(exported[name]) if name in exported else "(missing)"
+            print(f"  {name}: {before} → {after}")
+        print()
+        if choose("Overwrite existing file", "Cancel") == 2:
+            source.unlink()
+            print("Export cancelled.")
+            return
+        if not path.exists() or fields(path) != existing:
+            print(f"{path.name} changed during review. Export kept at {source}.")
+            return
+        show_screen(f"Level {level} · Replace exported JSON")
 
     flags = "-fT" if overwrite else "-nT"
     subprocess.run(["mv", flags, "--", source, path], check=True)
     if source.exists():
         print(f"{path.name} already exists. Export kept in ~/Downloads/{source.name}.")
     else:
-        print(f"Level {level}: Exported to {path}.")
+        print(f"Level {level} · JSON exported\n\n  {path}")
 
 
 def browse_levels(project, navigate, send):
     while True:
-        level = input("Please enter a level (1-10, Enter for menu): ").strip()
+        show_screen("Browse levels")
+        instructions = "Enter a level (1–10), or press Enter for the main menu."
+        level = prompt(instructions)
+        while level and not re.fullmatch(r"[1-9]|10", level):
+            print("Invalid level.")
+            level = prompt(instructions)
         if not level:
             return
-        if not re.fullmatch(r"[1-9]|10", level):
-            continue
         level = int(level)
+        show_screen(f"Browse levels · Level {level}")
         navigate(f"/level{level}.html", training=True)
         path = project / f"level{level}.json"
         while True:
@@ -483,6 +742,8 @@ def browse_levels(project, navigate, send):
                 return
             if choice == 3:
                 break
+            action = "Import JSON file" if choice == 1 else "Export JSON file"
+            show_screen(f"Level {level} · {action}")
             try:
                 if choice == 2:
                     export_level(level, path, send)
@@ -492,6 +753,40 @@ def browse_levels(project, navigate, send):
                 print(f"Missing file: {path.name}")
             except (OSError, ValueError, subprocess.CalledProcessError) as err:
                 print(f"Error: {err}")
+            print()
+
+
+def wait_for_evaluation(server, deadline: float) -> str:
+    shown_level = None
+    try:
+        while True:
+            level = server.evaluation_level
+            if level is not None and level != shown_level:
+                show_screen(f"Timed evaluation · Level {level}")
+                print("Press Ctrl+C to end the evaluation early.", flush=True)
+                shown_level = level
+            remaining = deadline - evaluation_now(monotonic(), server.evaluation_pause)
+            if remaining <= 0:
+                return "Time over."
+            if server.evaluation_ended.wait(min(0.5, remaining)):
+                return "Evaluation completed."
+    except KeyboardInterrupt:
+        return "Evaluation cancelled."
+
+
+def show_evaluation_results(
+    rounds: list[tuple[int, float]], started_at: float, finished_at: float
+) -> None:
+    show_screen("Timed evaluation · Results")
+    print("  Round   Level    Elapsed")
+    for index, (level, opened_at) in enumerate(rounds):
+        round_started = opened_at if index else started_at
+        round_ended = rounds[index + 1][1] if index + 1 < len(rounds) else finished_at
+        elapsed = int(round_ended - started_at) - int(round_started - started_at)
+        minutes, seconds = divmod(elapsed, 60)
+        print(f"  {index + 1:>5}   {level:>5}    {minutes} min {seconds:02d} sec")
+    minutes, seconds = divmod(int(finished_at - started_at), 60)
+    print(f"\n  Total: {minutes} min {seconds:02d} sec\n")
 
 
 def run_replay(server, backend, project, parser):
@@ -517,6 +812,12 @@ def run_replay(server, backend, project, parser):
     server.command = None
     server.results = Queue()
     server.browser_connected = Event()
+    server.evaluation_ended = Event()
+    server.evaluation_deadline = None
+    server.evaluation_pause = (None, 0.0)
+    server.evaluation_level = None
+    server.evaluation_rounds = []
+    server.evaluation_finished_at = None
     server.browser_deadline = 0
     username = (TRAINING_USERNAME or "").strip() or pwd.getpwuid(os.getuid()).pw_name
     username_json = json.dumps(username).replace("<", "\\u003c")
@@ -534,6 +835,12 @@ def run_replay(server, backend, project, parser):
             server.command = None
             target = f"Level {level}" if level is not None else "NetPractice"
             raise ValueError(f"No response from the browser. Please check that {target} is open.")
+        if payload.get("exportConfig"):
+            if result["message"]:
+                raise ValueError(result["message"])
+            if "config" not in result:
+                raise ValueError("The browser returned no JSON configuration.")
+            return result["config"]
         return result["message"]
 
     def navigate(page, *, training=False):
@@ -563,33 +870,81 @@ def run_replay(server, backend, project, parser):
     connection_watcher = Thread(target=watch_connection, daemon=True)
     try:
         url = f"http://127.0.0.1:{server.server_port}/"
-        print(url, flush=True)
-        if choose("Open a dedicated browser window", "Open manually") == 1:
+        print(f"Browser URL\n  {url}\n", flush=True)
+        browser_choice = choose("Open a dedicated browser window", "Open manually")
+        show_screen("Dedicated browser window" if browser_choice == 1 else "Manual browser setup")
+        print(f"Browser URL\n  {url}\n", flush=True)
+        if browser_choice == 1:
             browser.enter_context(open_browser(url, notify_closed))
         else:
             print("Please open the URL above in your preferred browser.")
-        print(f"Default Training username: {username}")
+        print(f"Default Training username: {username}\n")
         print("Waiting for the browser to connect...", flush=True)
         server.browser_connected.wait()
         connection_watcher.start()
-        print("Browser connected.")
+        notice = "Browser connected."
         while True:
-            choice = choose("Start test", "Browse levels", "Quit")
-            if choice == 3:
+            show_screen("Main menu")
+            if notice:
+                print(notice, end="\n\n")
+            notice = ""
+            choice = choose(
+                "Refresh browser and return to the start screen",
+                "Replay Training JSON files", "Browse levels",
+                "Start timed evaluation", "Quit",
+            )
+            if choice == 5:
+                show_screen("Exiting NetPractice Tester")
                 return
             try:
+                server.evaluation_deadline = None
                 if choice == 1:
+                    show_screen("Refresh browser")
+                    error = send(refreshHome=True)
+                    if error:
+                        raise ValueError(error)
+                    notice = "Browser returned to the start screen."
+                    continue
+                if choice == 2:
                     while run_training(project, send):
-                        print("All 10 levels completed.")
+                        show_screen("Training replay · Completed")
+                        print("All 10 levels completed.\n")
                         if choose("Restart from Level 1", "Return to the start screen") == 2:
+                            notice = "All 10 levels completed."
                             break
+                        show_screen("Restarting Training replay")
                         navigate("/")
-                else:
+                elif choice == 3:
                     browse_levels(project, navigate, send)
+                else:
+                    show_screen("Timed evaluation")
+                    navigate("/")
+                    server.evaluation_ended.clear()
+                    server.evaluation_level = None
+                    server.evaluation_rounds = []
+                    server.evaluation_finished_at = None
+                    server.evaluation_pause = (None, 0.0)
+                    error = send(evaluation=True)
+                    if error:
+                        raise ValueError(error)
+                    deadline = server.evaluation_deadline
+                    result = wait_for_evaluation(server, deadline)
+                    notice = result
+                    if result == "Time over.":
+                        continue
+                    server.evaluation_deadline = None
+                    if server.evaluation_finished_at is not None:
+                        show_evaluation_results(
+                            server.evaluation_rounds,
+                            deadline - EVALUATION_SECONDS,
+                            server.evaluation_finished_at,
+                        )
+                        print("Return to the start screen?\n")
+                        if choose("Yes", "No, leave the completion page open") == 2:
+                            continue
                 navigate("/")
             except ValueError as err:
-                print(f"Error: {err}")
-                print(f"Please open {url} to return to the start screen.")
+                notice = f"Error: {err}\nPlease open {url} to return to the start screen."
     except BrowserClosed:
         print("\nBrowser disconnected. Exiting.")
     except (EOFError, KeyboardInterrupt):
