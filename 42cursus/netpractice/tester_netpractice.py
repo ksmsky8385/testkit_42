@@ -939,9 +939,9 @@ def run_replay(server, backend, project, parser):
                             deadline - EVALUATION_SECONDS,
                             server.evaluation_finished_at,
                         )
-                        print("Return to the start screen?\n")
-                        if choose("Yes", "No, leave the completion page open") == 2:
-                            continue
+                        while prompt("Press Enter to return to the tester menu."):
+                            pass
+                        continue
                 navigate("/")
             except ValueError as err:
                 notice = f"Error: {err}\nPlease open {url} to return to the start screen."
