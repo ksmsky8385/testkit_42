@@ -592,8 +592,24 @@ def main():
     else:
         archive = project / "net_practice.1.9.tgz"
         if not archive.is_file():
-            locations = ", ".join(str(path) for path in app_locations)
-            parser.error(f"Could not find the tool in {locations} or the archive {archive}.")
+            downloaded = Path.home() / "Downloads" / archive.name
+            if not downloaded.is_file():
+                locations = ", ".join(str(path) for path in app_locations)
+                parser.error(
+                    f"Could not find the tool in {locations} or the archive "
+                    f"at {archive} or {downloaded}."
+                )
+            try:
+                with TemporaryDirectory(prefix=".netpractice-copy-", dir=project) as staging:
+                    staged_archive = Path(staging) / archive.name
+                    shutil.copyfile(downloaded, staged_archive)
+                    os.link(staged_archive, archive)
+                print(f"Copied {downloaded} to {archive}.")
+            except FileExistsError:
+                if not archive.is_file():
+                    parser.error(f"Cannot copy the archive because {archive} already exists.")
+            except OSError as error:
+                parser.error(f"Could not copy {downloaded} to {archive}: {error}")
         try:
             app = extract_app(archive, app_locations)
         except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
